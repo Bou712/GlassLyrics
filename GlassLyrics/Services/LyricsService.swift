@@ -7,10 +7,18 @@ final class LyricsService {
         self.session = session
     }
 
-    /// Fetches synced (or plain fallback) lyrics for a specific track from LRCLIB.
-    func fetchLyrics(for track: Track) async -> LyricsDocument {
-        // 1. Exact metadata match via /api/get
-        if let exact = await fetchExact(track: track) {
+    /// Fetches lyrics using Beautiful Lyrics' own API first (for Spotify tracks),
+    /// then falls back to strict-verified LRCLIB lookup so it never displays the wrong song.
+    func fetchLyrics(for track: Track, spotifyAccessToken: String? = nil) async -> LyricsDocument {
+        // 1. Try Beautiful Lyrics API directly (exact same provider as Spicetify Beautiful Lyrics!)
+        if track.source == .spotify, let token = spotifyAccessToken {
+            if let beautifulDoc = await fetchFromBeautifulLyricsAPI(spotifyTrackID: track.id, accessToken: token) {
+                return beautifulDoc
+            }
+        }
+
+        // 2. Exact metadata match via LRCLIB /api/get
+        if let exact = await fetchExactFromLRCLIB(track: track) {
             return LyricsParser.parse(
                 syncedLyrics: exact.syncedLyrics,
                 plainLyrics: exact.plainLyrics,
@@ -19,12 +27,16 @@ final class LyricsService {
             )
         }
 
-        // 2. Fallback to /api/search with cleaned title + primary artist
-        let primaryArtist = track.artist.components(separatedBy: ",").first ?? track.artist
+        // 3. Strict-verified LRCLIB search (prevents showing a completely different song!)
+        let primaryArtist = track.artist.components(separatedBy: ",").first?.trimmingCharacters(in: .whitespaces) ?? track.artist
         let cleanedTitle = cleanTrackTitle(track.title)
         let results = await searchSongs(query: "\(cleanedTitle) \(primaryArtist)")
 
-        if let best = results.first(where: { $0.syncedLyrics != nil }) ?? results.first {
+        let matchingResults = results.filter { candidate in
+            isGoodMatch(candidate: candidate, expectedTitle: cleanedTitle, expectedArtist: primaryArtist)
+        }
+
+        if let best = matchingResults.first(where: { $0.syncedLyrics != nil }) ?? matchingResults.first {
             return LyricsParser.parse(
                 syncedLyrics: best.syncedLyrics,
                 plainLyrics: best.plainLyrics,
@@ -33,7 +45,30 @@ final class LyricsService {
             )
         }
 
-        return LyricsDocument(lines: [], isSynced: false, isInstrumental: false, plainLyrics: nil)
+        return LyricsDocument(lines: [], syncType: .staticText, isInstrumental: false, plainLyrics: nil)
+    }
+
+    /// Queries Beautiful Lyrics' official backend for Syllable / Line / Static lyrics.
+    private func fetchFromBeautifulLyricsAPI(spotifyTrackID: String, accessToken: String) async -> LyricsDocument? {
+        guard let encodedID = spotifyTrackID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+              let url = URL(string: "https://beautiful-lyrics.socalifornian.live/lyrics/\(encodedID)") else {
+            return nil
+        }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        request.timeoutInterval = 8
+
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                return nil
+            }
+            return LyricsParser.parseBeautifulLyricsJSON(data)
+        } catch {
+            return nil
+        }
     }
 
     /// Searches LRCLIB for songs matching a user query.
@@ -46,7 +81,7 @@ final class LyricsService {
         guard let url = components.url else { return [] }
 
         var request = URLRequest(url: url)
-        request.setValue("GlassLyrics/1.0 (iOS)", forHTTPHeaderField: "User-Agent")
+        request.setValue("GlassLyrics/1.1 (iOS)", forHTTPHeaderField: "User-Agent")
 
         do {
             let (data, response) = try await session.data(for: request)
@@ -54,7 +89,6 @@ final class LyricsService {
                 return []
             }
             let decoded = try JSONDecoder().decode([LRCLibTrack].self, from: data)
-            // Prioritize tracks that have synced lyrics
             return decoded.sorted { lhs, rhs in
                 (lhs.syncedLyrics != nil ? 1 : 0) > (rhs.syncedLyrics != nil ? 1 : 0)
             }
@@ -85,7 +119,7 @@ final class LyricsService {
         }
     }
 
-    private func fetchExact(track: Track) async -> LRCLibTrack? {
+    private func fetchExactFromLRCLIB(track: Track) async -> LRCLibTrack? {
         var components = URLComponents(string: "https://lrclib.net/api/get")!
         components.queryItems = [
             URLQueryItem(name: "track_name", value: track.title),
@@ -96,7 +130,7 @@ final class LyricsService {
         guard let url = components.url else { return nil }
 
         var request = URLRequest(url: url)
-        request.setValue("GlassLyrics/1.0 (iOS)", forHTTPHeaderField: "User-Agent")
+        request.setValue("GlassLyrics/1.1 (iOS)", forHTTPHeaderField: "User-Agent")
 
         do {
             let (data, response) = try await session.data(for: request)
@@ -109,8 +143,29 @@ final class LyricsService {
         }
     }
 
+    private func isGoodMatch(candidate: LRCLibTrack, expectedTitle: String, expectedArtist: String) -> Bool {
+        let normCandTitle = normalize(cleanTrackTitle(candidate.trackName))
+        let normExpTitle = normalize(expectedTitle)
+        let normCandArtist = normalize(candidate.artistName)
+        let normExpArtist = normalize(expectedArtist)
+
+        let titleMatches = normCandTitle == normExpTitle
+            || normCandTitle.contains(normExpTitle)
+            || normExpTitle.contains(normCandTitle)
+
+        let artistMatches = normCandArtist == normExpArtist
+            || normCandArtist.contains(normExpArtist)
+            || normExpArtist.contains(normCandArtist)
+
+        return titleMatches && artistMatches
+    }
+
+    private func normalize(_ str: String) -> String {
+        str.lowercased()
+            .replacingOccurrences(of: #"[^a-z0-9]"#, with: "", options: .regularExpression)
+    }
+
     private func cleanTrackTitle(_ title: String) -> String {
-        // Strip common remaster/feat suffixes to improve search hit rate
         let patterns = [
             #"\s*\([^)]*remaster[^)]*\)"#,
             #"\s*-\s*.*remaster.*$"#,

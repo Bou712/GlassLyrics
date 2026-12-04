@@ -15,11 +15,12 @@ struct Track: Identifiable, Equatable {
     }
 }
 
-struct LyricWord: Identifiable, Equatable {
+struct LyricSyllable: Identifiable, Equatable {
     let id = UUID()
     let text: String
     let startTime: TimeInterval
     let endTime: TimeInterval
+    let isPartOfWord: Bool
 }
 
 struct LyricLine: Identifiable, Equatable {
@@ -27,19 +28,31 @@ struct LyricLine: Identifiable, Equatable {
     let startTime: TimeInterval
     let endTime: TimeInterval
     let text: String
-    let words: [LyricWord]
+    let syllables: [LyricSyllable]
+    let backgroundText: String?
+    let oppositeAligned: Bool
     let isInstrumental: Bool
 
-    var hasWordTiming: Bool {
-        !words.isEmpty
+    var hasSyllableTiming: Bool {
+        !syllables.isEmpty
     }
+}
+
+enum LyricsSyncType: Equatable {
+    case syllable
+    case line
+    case staticText
 }
 
 struct LyricsDocument: Equatable {
     let lines: [LyricLine]
-    let isSynced: Bool
+    let syncType: LyricsSyncType
     let isInstrumental: Bool
     let plainLyrics: String?
+
+    var isSynced: Bool {
+        syncType == .syllable || syncType == .line
+    }
 }
 
 struct LRCLibTrack: Codable, Identifiable {

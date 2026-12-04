@@ -12,8 +12,9 @@ final class PlayerViewModel: ObservableObject {
     // Playback state
     @Published var currentTrack: Track?
     @Published var artworkImage: UIImage?
+    @Published var blurredArtworkImage: UIImage?
     @Published var palette: ArtworkPalette = .defaultPalette
-    @Published var lyrics: LyricsDocument = LyricsDocument(lines: [], isSynced: false, isInstrumental: false, plainLyrics: nil)
+    @Published var lyrics: LyricsDocument = LyricsDocument(lines: [], syncType: .staticText, isInstrumental: false, plainLyrics: nil)
     @Published var currentTime: TimeInterval = 0
     @Published var isPlaying: Bool = false
     @Published var isLoadingLyrics: Bool = false
@@ -21,10 +22,11 @@ final class PlayerViewModel: ObservableObject {
 
     // UI & Visual preferences
     @Published var isCinemaMode: Bool = false
+    @Published var showPlaybackControls: Bool = false
     @Published var lyricFontScale: Double = 1.0 {
         didSet { UserDefaults.standard.set(lyricFontScale, forKey: "pref_font_scale") }
     }
-    @Published var blurIntensity: Double = 1.0 {
+    @Published var blurIntensity: Double = 0.4 {
         didSet { UserDefaults.standard.set(blurIntensity, forKey: "pref_blur_intensity") }
     }
     @Published var glowEnabled: Bool = true {
@@ -80,9 +82,8 @@ final class PlayerViewModel: ObservableObject {
     }
 
     var activeLineIndex: Int? {
-        guard !lyrics.lines.isEmpty else { return nil }
-        // Slight 0.15s lookahead feels snappier for singing along
-        let t = currentTime + 0.15
+        guard lyrics.isSynced, !lyrics.lines.isEmpty else { return nil }
+        let t = currentTime + 0.12
         for i in stride(from: lyrics.lines.count - 1, through: 0, by: -1) {
             if t >= lyrics.lines[i].startTime {
                 return i
@@ -217,6 +218,7 @@ final class PlayerViewModel: ObservableObject {
                 }
             } else {
                 artworkImage = nil
+                blurredArtworkImage = nil
                 withAnimation(.easeInOut(duration: 0.8)) {
                     palette = .defaultPalette
                 }
@@ -265,7 +267,6 @@ final class PlayerViewModel: ObservableObject {
             lastSyncDate = snapshot.timestamp
             statusMessage = nil
 
-            // Avoid jitter if already closely synced
             if trackChanged || abs(currentTime - snapshot.progress) > 0.65 {
                 currentTime = snapshot.progress
             }
@@ -283,7 +284,8 @@ final class PlayerViewModel: ObservableObject {
 
     private func fetchLyricsForCurrentTrack(_ track: Track) async {
         isLoadingLyrics = true
-        let fetched = await lyricsService.fetchLyrics(for: track)
+        let token = try? await authManager.validAccessToken()
+        let fetched = await lyricsService.fetchLyrics(for: track, spotifyAccessToken: token)
         if currentTrack?.id == track.id {
             lyrics = fetched
             isLoadingLyrics = false
@@ -296,16 +298,21 @@ final class PlayerViewModel: ObservableObject {
             if let image = UIImage(data: data) {
                 artworkImage = image
                 let extracted = ColorExtractor.extractPalette(from: image)
-                withAnimation(.easeInOut(duration: 1.0)) {
+                let blurred = await Task.detached(priority: .userInitiated) {
+                    BlurredArtworkBuilder.makeBlurredCircleArt(from: image)
+                }.value
+
+                withAnimation(.easeInOut(duration: 0.9)) {
                     palette = extracted
+                    blurredArtworkImage = blurred
                 }
             }
         } catch {
-            // Keep existing palette gracefully
+            // Keep existing artwork/palette gracefully
         }
     }
 
-    // MARK: - 60fps Local Time Interpolation
+    // MARK: - Local Time Interpolation
 
     private func startInterpolationTimer() {
         interpolationTimer?.invalidate()
@@ -330,23 +337,23 @@ final class PlayerViewModel: ObservableObject {
 
     func loadDemoTrack() {
         let demoLRC = """
-        [00:00.50]<00:00.50>Welcome <00:01.10>to <00:01.40>GlassLyrics
-        [00:03.20]<00:03.20>Beautiful <00:03.85>synced <00:04.40>lyrics <00:05.00>in <00:05.35>liquid <00:05.85>glass
-        [00:07.60]<00:07.60>Connect <00:08.20>Spotify <00:08.90>in <00:09.20>Settings
-        [00:10.80]<00:10.80>Or <00:11.15>tap <00:11.55>Search <00:12.15>to <00:12.50>play <00:12.95>any <00:13.45>song <00:14.00>right <00:14.55>now
-        [00:16.50]<00:16.50>Tap <00:16.95>any <00:17.35>line <00:17.85>to <00:18.20>jump <00:18.70>straight <00:19.30>there
-        [00:21.20]<00:21.20>Double <00:21.75>tap <00:22.25>for <00:22.65>Cinema <00:23.30>Mode
+        [00:00.50]<00:00.50>Welcome <00:01.00>to <00:01.25>GlassLyrics
+        [00:03.00]<00:03.00>Beautiful <00:03.65>Lyrics <00:04.25>redesigned <00:05.00>for <00:05.35>iPhone
+        [00:07.20]<00:07.20>Connect <00:07.85>Spotify <00:08.55>in <00:08.90>Settings
+        [00:10.50]<00:10.50>Or <00:10.85>tap <00:11.20>Search <00:11.80>to <00:12.10>play <00:12.55>any <00:12.95>song
+        [00:14.80]<00:14.80>Tap <00:15.20>the <00:15.50>cover <00:15.95>art <00:16.35>to <00:16.65>play <00:17.10>or <00:17.40>pause
+        [00:19.20]<00:19.20>Double <00:19.70>tap <00:20.15>lyrics <00:20.75>for <00:21.10>Cinema <00:21.75>Mode
         """
         currentTrack = Track(
             id: "demo-glasslyrics",
-            title: "GlassLyrics Preview",
+            title: "GlassLyrics",
             artist: "Connect Spotify or Search Any Song",
-            album: "Liquid Glass Experience",
-            duration: 28,
+            album: "Beautiful Lyrics for iPhone",
+            duration: 26,
             artworkURL: nil,
             source: .standalone
         )
-        lyrics = LyricsParser.parse(syncedLyrics: demoLRC, plainLyrics: nil, trackDuration: 28)
+        lyrics = LyricsParser.parse(syncedLyrics: demoLRC, plainLyrics: nil, trackDuration: 26)
         currentTime = 0
         lastSyncedProgress = 0
         lastSyncDate = Date()
@@ -357,9 +364,9 @@ final class PlayerViewModel: ObservableObject {
         let savedScale = UserDefaults.standard.double(forKey: "pref_font_scale")
         if savedScale > 0 { lyricFontScale = savedScale }
 
-        let savedBlur = UserDefaults.standard.object(forKey: "pref_blur_intensity") as? Double
-        if let savedBlur { blurIntensity = savedBlur }
-
+        if let savedBlur = UserDefaults.standard.object(forKey: "pref_blur_intensity") as? Double {
+            blurIntensity = savedBlur
+        }
         if UserDefaults.standard.object(forKey: "pref_glow_enabled") != nil {
             glowEnabled = UserDefaults.standard.bool(forKey: "pref_glow_enabled")
         }
