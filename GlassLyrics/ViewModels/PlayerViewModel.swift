@@ -5,7 +5,7 @@ import UIKit
 @MainActor
 final class PlayerViewModel: ObservableObject {
     // Services
-    let authManager = SpotifyAuthManager()
+    var authManager = SpotifyAuthManager()
     private lazy var spotifyService = SpotifyService(authManager: authManager)
     private let lyricsService = LyricsService()
 

@@ -47,12 +47,12 @@ enum ColorExtractor {
         let q3 = averageColor(in: rawData, width: width, xRange: 0..<8, yRange: 8..<16)
         let q4 = averageColor(in: rawData, width: width, xRange: 8..<16, yRange: 8..<16)
 
-        let colors = [q1, q2, q3, q4].map { boostVibrancy($0) }
+        let colors = [q1, q2, q3].map { boostVibrancy($0) }
         return ArtworkPalette(
             primary: colors[0],
             secondary: colors[1],
             tertiary: colors[2],
-            accent: brightenForAccent(colors[3])
+            accent: brightenForAccent(q4)
         )
     }
 
